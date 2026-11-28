@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { findDuplicates } from '../src/lib/dedupe';
-import { parseStatement } from '../src/lib/ocrParser';
+import { pickAmountReading, parseStatement } from '../src/lib/ocrParser';
 import { normalizeMerchant, suggestCategory } from '../src/lib/merchant';
 import type { Transaction } from '../src/lib/types';
 
@@ -111,6 +111,51 @@ describe('statement parser: card app with dd.mm.yy dates and an installments but
     expect(drafts[1].uncertain).toContain('merchant');
     expect(drafts[1].reasons?.merchant).toBeTruthy();
     expect(drafts[1].reasons?.transactionDate).toBe('לא נמצא תאריך בשורה');
+  });
+});
+
+describe('statement parser: card app list (date above each row, charge date without a year)', () => {
+  // OCR output of a real card-app screenshot, after the digit-only re-read of the amounts.
+  const lines = [
+    { text: 'לחיובב-10/12', confidence: 90, numText: "10/12-2 2I'N7" },
+    { text: '23/11/26', confidence: 95, numText: '23/11/26' },
+    { text: 'שופרסל דיל רמלה לוד              הצפונ\u200em22.00\u200f', confidence: 91, numText: "22.00              OND TI7 NIN 7'T 7019IW" },
+    { text: '23/11/26', confidence: 95, numText: '23/11/26' },
+    { text: 'שופרסל דיל רמלה לוד             הצפונ 51 250\u200emw\u200f', confidence: 91, numText: "mw 250.51               OND TI7 NIN 7'T 7019IW" },
+    { text: '1 מתוך 2 - \u200eDIDO\u200f העסקה₪501.02', confidence: 94, numText: '501.02 N{JOVUN DIDO - 2 [INN 1' },
+    { text: '21/11/26', confidence: 91, numText: '21/11/26' },
+    { text: 'פז \u200eYELLOW/\u200f לוד                    ויסוצקי 5₪', confidence: 92, numText: "54.35                    1TI¥I10' TI'7 YELLOW/ 19", amountUnsure: true },
+    { text: '19/11/26', confidence: 93, numText: '19/11/26' },
+    { text: 'מנטה קמעונאות דרכים             בע"מ2', confidence: 92, numText: '71             "YA DOT NINIYNI DOIN 77' },
+    { text: 'שדה                                    בוקר 2₪', confidence: 93, numText: 'Ww 21.90                                    JIA NTW' },
+  ];
+  const { drafts } = parseStatement(lines, '2026-11-28');
+  it('a year-less charge date is the upcoming one, not last year', () => {
+    expect(drafts.every((d) => d.explicitChargeDate === '2026-12-10')).toBe(true);
+  });
+  it('rows, amounts and installments', () => {
+    expect(drafts.map((d) => [d.transactionDate, d.merchant, d.amountAgorot, d.installmentIndex ?? null])).toEqual([
+      ['2026-11-23', 'שופרסל דיל רמלה לוד הצפונ', 2200, null],
+      ['2026-11-23', 'שופרסל דיל רמלה לוד הצפונ', 25051, 1],
+      ['2026-11-21', 'פז YELLOW/ לוד ויסוצקי', 5435, null],
+      ['2026-11-19', 'מנטה קמעונאות דרכים בע"מ שדה בוקר', 2190, null],
+    ]);
+  });
+  it('each row has its own date line, so dates are not flagged; an unsure amount is', () => {
+    expect(drafts.map((d) => d.uncertain)).toEqual([[], [], ['amountAgorot'], []]);
+    expect(drafts[2].reasons?.amountAgorot).toContain('לא נקראו בבירור');
+  });
+});
+
+describe('amount re-read vote', () => {
+  it('majority wins; a tie goes to the reading with more digits', () => {
+    expect(pickAmountReading(['4.35', '5435', '4.35', '54.35'])).toBe('54.35');
+    expect(pickAmountReading(['1250.51', '250.51', '250.51', '250.51'])).toBe('250.51');
+    expect(pickAmountReading(['22.00', '022.00', '22.00'])).toBe('22.00');
+    expect(pickAmountReading(['1,234.50', '1234.50'])).toBe('1234.50');
+  });
+  it('no reading with agorot: not an amount', () => {
+    expect(pickAmountReading(['1386', '1386'])).toBeNull();
   });
 });
 

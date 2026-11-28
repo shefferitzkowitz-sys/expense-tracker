@@ -59,7 +59,10 @@ export async function draftsToRows(drafts: Draft[], imageIndex: number, cardId: 
   return drafts.map((d, i) => {
     let chargeDate: ISODate | '' = '';
     let chargeDateSource: ChargeDateSource = 'predicted';
-    if (d.explicitChargeDate && (!card || nearBillingDay(d.explicitChargeDate, card.billingDay))) {
+    // A printed charge date is used only if it fits this card and comes after the purchase; otherwise it is
+    // another date on the page (or a misread year) and the charge date is computed.
+    const fits = d.explicitChargeDate && (!d.transactionDate || d.explicitChargeDate >= d.transactionDate) && (!card || nearBillingDay(d.explicitChargeDate, card.billingDay));
+    if (fits && d.explicitChargeDate) {
       chargeDate = d.explicitChargeDate;
       chargeDateSource = 'explicit';
     } else if (d.transactionDate && card) {
