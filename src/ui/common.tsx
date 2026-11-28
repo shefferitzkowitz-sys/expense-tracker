@@ -40,7 +40,7 @@ export function MonthPicker({ month, onChange }: { month: MonthKey; onChange: (m
   );
 }
 
-export function AmountInput({ value, onChange, id, invalid }: { value: number | null; onChange: (a: number | null) => void; id?: string; invalid?: boolean }) {
+export function AmountInput({ value, onChange, id, invalid, className }: { value: number | null; onChange: (a: number | null) => void; id?: string; invalid?: boolean; className?: string }) {
   const [text, setText] = useState(value == null ? '' : agorotToInput(value));
   useEffect(() => {
     const parsed = parseAmount(text);
@@ -50,7 +50,7 @@ export function AmountInput({ value, onChange, id, invalid }: { value: number | 
   return (
     <input
       id={id}
-      className={invalid ? 'invalid' : undefined}
+      className={className || (invalid ? 'invalid' : undefined)}
       inputMode="decimal"
       dir="ltr"
       placeholder="0.00"

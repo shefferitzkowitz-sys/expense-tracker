@@ -17,6 +17,8 @@ export interface Draft {
   explicitChargeDate?: ISODate;
   rawText: string;
   uncertain: string[]; // field names that need review
+  /** Short Hebrew reason per uncertain field, shown next to the highlighted field in the review. */
+  reasons?: Record<string, string>;
   /** Category text from the statement (e.g. a card company's "sector" column), used only as a suggestion. */
   categoryHint?: string;
   /** Why this row looks unlikely to be a real transaction; such rows start unselected in the review. */
@@ -45,6 +47,16 @@ const PERCENT = /-?\d+(?:[.,]\d+)?\s*%|%\s*-?\d+(?:[.,]\d+)?/g;
 const DISCOUNT = /(הנחה|הנחת|הטבה|החזר כספי|קשבק|cashback)/i;
 /** A single statement line above this is far more likely a misread (limit, balance) than a purchase. */
 const MAX_PLAUSIBLE = 2_000_000; // ₪20,000 in agorot
+
+/** Marks a field for review with a short reason (the first reason given for a field is kept). */
+export function flagField(d: { uncertain: string[]; reasons?: Record<string, string> }, field: string, reason: string): void {
+  if (!d.uncertain.includes(field)) d.uncertain.push(field);
+  d.reasons ??= {};
+  d.reasons[field] ??= reason;
+}
+
+/** Card apps print action buttons next to the date under a purchase; they are not part of the row's text. */
+const UI_LABELS = /פריס[הת]\s*ל?תשלומים|לפריסה|פרטי\s*(?:ה)?עסקה|לפרטים|פרטים\s*נוספים|הצג\s*עוד|עוד\s*פרטים|לפירוט|פירוט\s*עסקה|לדיווח|שיתוף/g;
 
 /** Infers the year of a dd/mm date with no year: the most recent such date not after today. */
 function inferYear(day: number, month: number, today: ISODate): ISODate | null {
@@ -186,7 +198,7 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
       if (prev && prev.amountAgorot != null && Math.abs(parsed[0]) < Math.abs(prev.amountAgorot)) {
         prev.amountAgorot = prev.amountAgorot - Math.abs(parsed[0]) * Math.sign(prev.amountAgorot);
         prev.rawText += `\n${line.text}`;
-        if (!prev.uncertain.includes('amountAgorot')) prev.uncertain.push('amountAgorot');
+        flagField(prev, 'amountAgorot', `חושב אחרי הנחה של ${(Math.abs(parsed[0]) / 100).toFixed(2)}`);
       }
       continue;
     }
@@ -197,17 +209,19 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
         // Installment note on its own line (its date may have been unreadable).
         prevDraft.installmentIndex = installmentIndex;
         prevDraft.installmentCount = installmentCount;
-        if (layout !== 'above' && !ownDate.has(prevDraft) && !prevDraft.uncertain.includes('transactionDate')) prevDraft.uncertain.push('transactionDate');
+        if (layout !== 'above' && !ownDate.has(prevDraft)) flagField(prevDraft, 'transactionDate', 'התאריך לא נקרא מהצילום');
         continue;
       }
-      if (!date || cleanMerchant(text).length > 12) continue;
+      // A date line may also carry an action button ("פריסה לתשלומים"); without it the date stands alone.
+      if (!date || cleanMerchant(text.replace(UI_LABELS, ' ')).length > 12) continue;
       const numeric = !HEB_DATE.test(date.match);
       if (numeric && layout === undefined) layout = drafts.length > 0 && !ownDate.has(drafts[drafts.length - 1]) ? 'below' : 'above';
       const prev = drafts[drafts.length - 1];
       if (numeric && layout === 'below' && prev && !ownDate.has(prev)) {
         prev.transactionDate = date.date;
         prev.uncertain = prev.uncertain.filter((f) => f !== 'transactionDate');
-        if (date.uncertain) prev.uncertain.push('transactionDate');
+        if (prev.reasons) delete prev.reasons.transactionDate;
+        if (date.uncertain) flagField(prev, 'transactionDate', 'השנה לא הופיעה בצילום והושלמה');
         if (installmentIndex && !prev.installmentIndex) {
           prev.installmentIndex = installmentIndex;
           prev.installmentCount = installmentCount;
@@ -240,13 +254,22 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
     }
     if (amountAgorot === 0) continue;
 
-    const uncertain: string[] = [];
-    if (line.confidence < 70) uncertain.push('all');
+    const flags = { uncertain: [] as string[], reasons: {} as Record<string, string> };
     const transactionDate = date?.date ?? headerDate;
-    if (!transactionDate) uncertain.push('transactionDate');
-    else if (!date || date.uncertain) uncertain.push('transactionDate');
-    if (merchant.length < 2) uncertain.push('merchant');
-    if (new Set(parsed).size > 1) uncertain.push('amountAgorot');
+    // In the "date under the merchant" layout the date line comes next and clears this flag.
+    if (!transactionDate) flagField(flags, 'transactionDate', 'לא נמצא תאריך בשורה');
+    else if (!date) flagField(flags, 'transactionDate', 'התאריך נלקח מכותרת שמעל השורה');
+    else if (date.uncertain) flagField(flags, 'transactionDate', 'השנה לא הופיעה בצילום והושלמה');
+    if (merchant.length < 2) flagField(flags, 'merchant', 'שם בית העסק לא נקרא');
+    if (new Set(parsed).size > 1) {
+      const list = [...new Set(parsed)].map((a) => (a / 100).toFixed(2)).join(', ');
+      flagField(flags, 'amountAgorot', `נמצאו כמה סכומים בשורה (${list}), נבחר ${(amountAgorot / 100).toFixed(2)}`);
+    }
+    if (line.confidence < 70) {
+      // Low OCR confidence: point at the fields read from the text, unless they already have a reason.
+      for (const f of ['merchant', 'amountAgorot', 'transactionDate']) if (f !== 'transactionDate' || date) flagField(flags, f, 'הטקסט בשורה נקרא באיכות נמוכה, כדאי להשוות לצילום');
+    }
+    const { uncertain, reasons } = flags;
 
     const draft: Draft = {
       transactionDate: layout === 'below' && !date ? undefined : transactionDate,
@@ -256,6 +279,7 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
       installmentCount,
       rawText: line.text,
       uncertain,
+      reasons,
       categoryHint,
     };
     if (Math.abs(amountAgorot) > MAX_PLAUSIBLE) draft.suspicious = 'סכום גבוה במיוחד';
