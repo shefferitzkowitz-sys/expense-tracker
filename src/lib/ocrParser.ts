@@ -6,6 +6,8 @@ export interface OcrLine {
   confidence: number; // 0..100
   /** The same line read by a Latin-only pass, which reads dates and amounts far more reliably than the Hebrew pass. */
   numText?: string;
+  /** The Latin pass's separate readings of an amount on this line disagreed. */
+  amountUnsure?: boolean;
 }
 
 export interface Draft {
@@ -48,6 +50,27 @@ const DISCOUNT = /(הנחה|הנחת|הטבה|החזר כספי|קשבק|cashbac
 /** A single statement line above this is far more likely a misread (limit, balance) than a purchase. */
 const MAX_PLAUSIBLE = 2_000_000; // ₪20,000 in agorot
 
+/**
+ * Combines several digit-only readings of one amount: the digits most readings agree on win, and on a tie
+ * the longer reading (a dropped digit is a far more common misread than an extra one). Returns the amount
+ * with two decimals, or null when no reading looks like an amount with agorot.
+ */
+export function pickAmountReading(readings: string[]): string | null {
+  if (!readings.some((r) => /\d[.,]\d{2}$/.test(r.trim()))) return null;
+  const counts = new Map<string, number>();
+  for (const r of readings) {
+    const d = r.replace(/\D/g, '');
+    if (d.length >= 3) counts.set(d, (counts.get(d) ?? 0) + 1);
+  }
+  let best = '';
+  for (const [d, n] of counts) {
+    const bn = counts.get(best) ?? 0;
+    if (n > bn || (n === bn && d.length > best.length)) best = d;
+  }
+  if (!best) return null;
+  return `${best.slice(0, -2).replace(/^0+(?=\d)/, '')}.${best.slice(-2)}`;
+}
+
 /** Marks a field for review with a short reason (the first reason given for a field is kept). */
 export function flagField(d: { uncertain: string[]; reasons?: Record<string, string> }, field: string, reason: string): void {
   if (!d.uncertain.includes(field)) d.uncertain.push(field);
@@ -64,6 +87,14 @@ function inferYear(day: number, month: number, today: ISODate): ISODate | null {
   const thisYear = makeDate(y, month, day);
   const candidate = thisYear <= today ? thisYear : makeDate(y - 1, month, day);
   return isValidDate(candidate) ? candidate : null;
+}
+
+/** A charge date printed without a year ("לחיוב ב-10/12") is upcoming or recent: take the year nearest today. */
+function nearestYear(date: ISODate, today: ISODate): ISODate {
+  const t = (d: ISODate) => Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10));
+  const y = Number(today.slice(0, 4));
+  const options = [y - 1, y, y + 1].map((yy) => `${yy}${date.slice(4)}`).filter(isValidDate);
+  return options.sort((a, b) => Math.abs(t(a) - t(today)) - Math.abs(t(b) - t(today)))[0] ?? date;
 }
 
 export function findDate(text: string, today: ISODate): { date: ISODate; match: string; uncertain: boolean } | null {
@@ -97,6 +128,20 @@ function lastDate(text: string, today: ISODate): ReturnType<typeof findDate> {
   return findDate(text, today);
 }
 
+/** Merchant name from a row's text once dates and amounts are removed. */
+function merchantText(text: string, twoPass: boolean): string {
+  // A shekel sign misread as a Latin letter sticks to the merchant name ("הצפונm22.00").
+  let t = text.replace(/(?<=[א-ת"'״׳])[A-Za-z]{1,2}(?=\s|$)/g, ' ');
+  // Two-pass OCR: digits in the Hebrew pass are misreads, and so are lone Hebrew letters.
+  const junk = /(^|\s)([\d.,/()|\\$€£%*=₪-]+|[א-ת])(?=\s|$)/g;
+  if (twoPass) t = t.replace(junk, ' ').replace(junk, ' ').replace(/(הנחה|הנחת|הטבה)[^]*$/, ' ');
+  // A misread digit glued to the end of a Hebrew word ("בע"מ2").
+  if (twoPass) t = t.replace(/(?<=[א-ת"״])\d{1,2}(?=\s|$)/g, ' ');
+  // Short tokens mixing digits and Latin letters ("250mw") are a misread amount with its shekel sign.
+  if (twoPass) t = t.replace(/(^|\s)(?=\S*\d)(?=\S*[A-Za-z])[\dA-Za-z.,]{2,6}(?=\s|$)/g, ' ');
+  return cleanMerchant(t.replace(/₪|ש["״]ח/g, ' '));
+}
+
 function cleanMerchant(text: string): string {
   return text
     .replace(/[|•·*_~=<>{}[\]]/g, ' ')
@@ -123,6 +168,10 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
   // it. A charge date printed before any row (a header) applies to the rows after it.
   let sectionStart = 0;
   let headerCharge: ISODate | undefined;
+  // Rows counted when the last date header was read: an installment note must belong to a row under it.
+  let draftsAtHeader = 0;
+  // A long merchant name can wrap: the line above the amount line (after the row's date) starts the name.
+  let pendingName = '';
 
   for (const line of lines) {
     let text = line.text.replace(/[‎‏]/g, '').trim();
@@ -133,7 +182,9 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
     let num = line.numText ? splitAmounts(line.numText.replace(/[‎‏]/g, '')) : undefined;
 
     if (CHARGE_HINT.test(text)) {
-      const d = (num && lastDate(num, today)) || findDate(text, today);
+      const found = (num && lastDate(num, today)) || findDate(text, today);
+      // findDate puts a year-less date in the past, but a charge date is usually still ahead.
+      const d = found && (found.uncertain ? { ...found, date: nearestYear(found.date, today) } : found);
       if (d) {
         explicitChargeDate = d.date;
         if (drafts.length === 0) headerCharge = d.date;
@@ -176,6 +227,16 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
       text = text.replace(inst[0], ' ');
     }
 
+    // "1 מתוך 2 - סכום העסקה ₪501.02" under a purchase: installment details of the row above; its amount
+    // is the whole deal, not a charge.
+    const prevRow = drafts[drafts.length - 1];
+    if (installmentIndex && !date && prevRow && !prevRow.installmentIndex && /עסק|סכום/.test(text) && (layout !== 'above' || drafts.length > draftsAtHeader)) {
+      prevRow.installmentIndex = installmentIndex;
+      prevRow.installmentCount = installmentCount;
+      prevRow.rawText += `\n${line.text}`;
+      continue;
+    }
+
     const hadPercent = PERCENT.test(text);
     PERCENT.lastIndex = 0;
     if (hadPercent || NON_TX.test(text)) {
@@ -212,8 +273,16 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
         if (layout !== 'above' && !ownDate.has(prevDraft)) flagField(prevDraft, 'transactionDate', 'התאריך לא נקרא מהצילום');
         continue;
       }
+      if (!date) {
+        // Text only: in the "date above" layout it may be the first line of a wrapped merchant name.
+        const name = merchantText(text, !!num);
+        pendingName = layout === 'above' && headerDate && /[א-תA-Za-z]{2}/.test(name) && !NOISE.test(name) && !NON_TX.test(name) && !UI_LABELS.test(name) ? name : '';
+        UI_LABELS.lastIndex = 0;
+        continue;
+      }
       // A date line may also carry an action button ("פריסה לתשלומים"); without it the date stands alone.
-      if (!date || cleanMerchant(text.replace(UI_LABELS, ' ')).length > 12) continue;
+      if (cleanMerchant(text.replace(UI_LABELS, ' ')).length > 12) continue;
+      pendingName = '';
       const numeric = !HEB_DATE.test(date.match);
       if (numeric && layout === undefined) layout = drafts.length > 0 && !ownDate.has(drafts[drafts.length - 1]) ? 'below' : 'above';
       const prev = drafts[drafts.length - 1];
@@ -229,14 +298,16 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
         ownDate.add(prev);
       } else {
         headerDate = date.date; // date header line
+        draftsAtHeader = drafts.length;
       }
       continue;
     }
     if (NOISE.test(cleanMerchant(text))) continue;
 
     for (const a of textAmounts) text = text.replace(a, ' ');
-    if (num) text = text.replace(/(^|\s)([\d.,/()|\\$€£%*=-]+|[א-ת])(?=\s|$)/g, ' ').replace(/(^|\s)([\d.,/()|\\$€£%*=-]+|[א-ת])(?=\s|$)/g, ' ').replace(/(הנחה|הנחת|הטבה)[^]*$/, ' ');
-    const merchant = cleanMerchant(text.replace(/₪|ש["״]ח/g, ' '));
+    let merchant = merchantText(text, !!num);
+    if (pendingName && !date) merchant = cleanMerchant(`${pendingName} ${merchant}`);
+    pendingName = '';
     let amountAgorot = parsed[0];
     if (parsed.length > 1) {
       const abs = parsed.map(Math.abs);
@@ -258,13 +329,15 @@ export function parseStatement(lines: OcrLine[], today: ISODate = todayLocal()):
     const transactionDate = date?.date ?? headerDate;
     // In the "date under the merchant" layout the date line comes next and clears this flag.
     if (!transactionDate) flagField(flags, 'transactionDate', 'לא נמצא תאריך בשורה');
-    else if (!date) flagField(flags, 'transactionDate', 'התאריך נלקח מכותרת שמעל השורה');
-    else if (date.uncertain) flagField(flags, 'transactionDate', 'השנה לא הופיעה בצילום והושלמה');
+    // A date line right above the row is the row's own date; a date shared by several rows is less certain.
+    else if (!date && drafts.length > draftsAtHeader) flagField(flags, 'transactionDate', 'התאריך נלקח מכותרת שמעל השורה');
+    else if (date?.uncertain) flagField(flags, 'transactionDate', 'השנה לא הופיעה בצילום והושלמה');
     if (merchant.length < 2) flagField(flags, 'merchant', 'שם בית העסק לא נקרא');
     if (new Set(parsed).size > 1) {
       const list = [...new Set(parsed)].map((a) => (a / 100).toFixed(2)).join(', ');
       flagField(flags, 'amountAgorot', `נמצאו כמה סכומים בשורה (${list}), נבחר ${(amountAgorot / 100).toFixed(2)}`);
     }
+    if (line.amountUnsure) flagField(flags, 'amountAgorot', 'הספרות של הסכום לא נקראו בבירור, כדאי להשוות לצילום');
     if (line.confidence < 70) {
       // Low OCR confidence: point at the fields read from the text, unless they already have a reason.
       for (const f of ['merchant', 'amountAgorot', 'transactionDate']) if (f !== 'transactionDate' || date) flagField(flags, f, 'הטקסט בשורה נקרא באיכות נמוכה, כדאי להשוות לצילום');
