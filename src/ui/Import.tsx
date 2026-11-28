@@ -23,6 +23,9 @@ interface Img {
 
 type Stage = 'pick' | 'ocr' | 'review' | 'done';
 
+const REVIEW_FIELDS = ['transactionDate', 'amountAgorot', 'merchant'];
+const FIELD_NAMES: Record<string, string> = { transactionDate: 'תאריך', amountAgorot: 'סכום', merchant: 'בית עסק' };
+
 export function Import({ data, goSettings }: { data: AppData; goSettings: () => void }) {
   const cards = data.cards.filter((c) => c.active);
   const [cardId, setCardId] = useState(cards[0]?.id ?? '');
@@ -99,6 +102,12 @@ export function Import({ data, goSettings }: { data: AppData; goSettings: () => 
     setRows((prev) => prev.map((r) => {
       if (r.key !== key) return r;
       const next = { ...r, ...patch };
+      // A field the person edited is no longer "suspect": drop its highlight and reason.
+      const edited: string[] = REVIEW_FIELDS.filter((f) => f in patch);
+      if (edited.length) {
+        next.uncertain = next.uncertain.includes('all') ? REVIEW_FIELDS.filter((f) => !edited.includes(f)) : next.uncertain.filter((f) => !edited.includes(f));
+        if (next.reasons) next.reasons = Object.fromEntries(Object.entries(next.reasons).filter(([f]) => !edited.includes(f)));
+      }
       const dateInputs = 'transactionDate' in patch || 'installmentIndex' in patch;
       if (dateInputs && next.chargeDateSource === 'predicted' && card && isValidDate(next.transactionDate)) next.chargeDate = rowChargeDate(next.transactionDate, card.billingDay, next.installmentIndex);
       if (patch.chargeDate !== undefined && !dateInputs) next.chargeDateSource = 'manual';
@@ -247,14 +256,22 @@ export function Import({ data, goSettings }: { data: AppData; goSettings: () => 
   );
 }
 
-function ReviewRowEditor({ row, data, onChange, onRemove }: { row: ReviewRow; data: AppData; onChange: (p: Partial<ReviewRow>) => void; onRemove: () => void }) {
+export function ReviewRowEditor({ row, data, onChange, onRemove }: { row: ReviewRow; data: AppData; onChange: (p: Partial<ReviewRow>) => void; onRemove: () => void }) {
   const flag = (f: string) => row.uncertain.includes(f) || row.uncertain.includes('all');
-  const missing = (v: unknown) => row.include && (v === '' || v == null);
+  const missing = (v: unknown) => row.include && (v === '' || v == null || (typeof v === 'string' && !v.trim()));
+  // Missing fields get a red frame; fields the reader was unsure about get an amber frame and the reason.
+  const cls = (f: string, v: unknown) => (missing(v) ? 'invalid' : flag(f) ? 'suspect' : '');
+  const why = (f: string, v: unknown) => {
+    if (missing(v)) return <span className="why missing">חסר, יש להשלים</span>;
+    if (!flag(f)) return undefined;
+    return <span className="why">{row.reasons?.[f] ?? 'הקריאה לא ודאית, כדאי להשוות לצילום'}</span>;
+  };
+  const suspectFields = REVIEW_FIELDS.filter((f) => flag(f));
   return (
     <div className={`review-row ${row.include ? '' : 'off'}`}>
       <div className="review-row-top">
         <label className="check"><input type="checkbox" checked={row.include} onChange={(e) => onChange({ include: e.target.checked })} /> לשמור</label>
-        {row.uncertain.length > 0 && <span className="badge warn">לבדיקה</span>}
+        {suspectFields.length > 0 && <span className="badge warn">לבדיקה: {suspectFields.map((f) => FIELD_NAMES[f]).join(', ')}</span>}
         {row.suspicious && !row.include && <span className="badge">לא סומן: {row.suspicious}</span>}
         <button className="link danger" onClick={onRemove}>מחיקה</button>
       </div>
@@ -278,21 +295,21 @@ function ReviewRowEditor({ row, data, onChange, onRemove }: { row: ReviewRow; da
         </div>
       )}
       <div className="grid2">
-        <Field label="תאריך עסקה">
-          <input type="date" className={flag('transactionDate') || missing(row.transactionDate) ? 'invalid' : ''} value={row.transactionDate} onChange={(e) => onChange({ transactionDate: e.target.value })} />
+        <Field label="תאריך עסקה" hint={why('transactionDate', row.transactionDate)}>
+          <input type="date" className={cls('transactionDate', row.transactionDate)} value={row.transactionDate} onChange={(e) => onChange({ transactionDate: e.target.value })} />
         </Field>
-        <Field label="סכום">
-          <AmountInput value={row.amountAgorot} invalid={flag('amountAgorot') || missing(row.amountAgorot)} onChange={(a) => onChange({ amountAgorot: a })} />
+        <Field label="סכום" hint={why('amountAgorot', row.amountAgorot)}>
+          <AmountInput value={row.amountAgorot} className={cls('amountAgorot', row.amountAgorot)} onChange={(a) => onChange({ amountAgorot: a })} />
         </Field>
       </div>
-      <Field label="בית עסק">
-        <input className={flag('merchant') || (row.include && !row.merchant.trim()) ? 'invalid' : ''} value={row.merchant} onChange={(e) => onChange({ merchant: e.target.value })} />
+      <Field label="בית עסק" hint={why('merchant', row.merchant)}>
+        <input className={cls('merchant', row.merchant)} value={row.merchant} onChange={(e) => onChange({ merchant: e.target.value })} />
       </Field>
       <div className="grid2">
         <Field label="קטגוריה">
           <CategorySelect categories={data.categories} value={row.categoryId} onChange={(v) => onChange({ categoryId: v, categoryTouched: true })} />
         </Field>
-        <Field label={`מועד חיוב${row.chargeDateSource === 'explicit' ? ' (מהצילום)' : row.chargeDateSource === 'predicted' ? ' (מחושב)' : ''}`}>
+        <Field label={`מועד חיוב${row.chargeDateSource === 'explicit' ? ' (מהצילום)' : row.chargeDateSource === 'predicted' ? ' (מחושב)' : ''}`} hint={missing(row.chargeDate) ? <span className="why missing">{row.transactionDate ? 'חסר, יש להשלים' : 'יחושב אחרי מילוי תאריך העסקה'}</span> : undefined}>
           <input type="date" className={missing(row.chargeDate) ? 'invalid' : ''} value={row.chargeDate} onChange={(e) => onChange({ chargeDate: e.target.value })} />
         </Field>
       </div>

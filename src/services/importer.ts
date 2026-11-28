@@ -27,6 +27,8 @@ export interface ReviewRow {
   installmentCount?: number;
   createFuture: boolean;
   uncertain: string[];
+  /** Why each uncertain field needs review (shown under the highlighted field). */
+  reasons?: Record<string, string>;
   rawText: string;
   suspicious?: string;
   duplicate?: { existingId: string; kind: MatchKind; reasons: string[]; summary: string; action: DupAction };
@@ -77,6 +79,7 @@ export async function draftsToRows(drafts: Draft[], imageIndex: number, cardId: 
       installmentCount: d.installmentCount,
       createFuture: !!(d.installmentIndex && d.installmentCount && d.installmentIndex < d.installmentCount),
       uncertain: d.uncertain,
+      reasons: d.reasons,
       rawText: d.rawText,
       suspicious: d.suspicious,
     };

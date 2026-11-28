@@ -83,6 +83,37 @@ describe('statement parser layouts', () => {
   });
 });
 
+describe('statement parser: card app with dd.mm.yy dates and an installments button', () => {
+  it('reads the date under every row, also next to the "פריסה לתשלומים" button', () => {
+    const { drafts } = parseStatement([
+      { text: 'טעינות "חבר" טעמים 420.00', confidence: 88, numText: 'nmyuv "730" mavyn 420.00' },
+      { text: 'פריסה לתשלומים 17.11.26', confidence: 80, numText: 'oan>wnd non) 17.11.26' },
+      { text: 'חבר מהסרטסים 114.00', confidence: 85, numText: 'n7DD 114.00' },
+      { text: '23.11.26', confidence: 90, numText: '23.11.26' },
+      { text: 'סופר דוגמה 54.90', confidence: 90 },
+      { text: '24.11.26 פריסה לתשלומים', confidence: 90 },
+    ], '2026-11-28');
+    expect(drafts.map((d) => [d.transactionDate, d.amountAgorot])).toEqual([
+      ['2026-11-17', 42000],
+      ['2026-11-23', 11400],
+      ['2026-11-24', 5490],
+    ]);
+    expect(drafts.every((d) => !d.suspicious && !d.uncertain.includes('transactionDate'))).toBe(true);
+  });
+  it('gives a reason for each field that needs review', () => {
+    const { drafts } = parseStatement([
+      { text: 'קפה דוגמה 80.00 60.00', confidence: 90 },
+      { text: '20/11/2026', confidence: 90 },
+      { text: 'ס 30.00', confidence: 50 },
+    ], '2026-11-28');
+    expect(drafts[0].uncertain).toEqual(['amountAgorot']);
+    expect(drafts[0].reasons?.amountAgorot).toContain('80.00');
+    expect(drafts[1].uncertain).toContain('merchant');
+    expect(drafts[1].reasons?.merchant).toBeTruthy();
+    expect(drafts[1].reasons?.transactionDate).toBe('לא נמצא תאריך בשורה');
+  });
+});
+
 describe('statement parser: noise and discounts', () => {
   it('skips interest/credit text and percentages', () => {
     const { drafts } = parseStatement([

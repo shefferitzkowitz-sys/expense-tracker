@@ -1,5 +1,5 @@
 import { todayLocal, type ISODate } from './dates';
-import { CHARGE_HINT, findDate, INSTALLMENT, type Draft } from './ocrParser';
+import { CHARGE_HINT, findDate, flagField, INSTALLMENT, type Draft } from './ocrParser';
 import type { Table } from './sheet';
 
 type Field = 'date' | 'merchant' | 'chargeAmount' | 'txAmount' | 'chargeDate' | 'type' | 'notes' | 'sector';
@@ -88,9 +88,9 @@ export function parseStatementTables(tables: Table[], today: ISODate = todayLoca
       const tx = parseMoneyCell(cell('txAmount'));
       if (!date || (!charge && !tx)) continue; // totals, notes, disclaimers
 
-      const uncertain: string[] = [];
+      const flags = { uncertain: [] as string[], reasons: {} as Record<string, string> };
       let amount = charge ?? tx!;
-      if (!charge && tx && tx.currency === 'foreign') uncertain.push('amountAgorot'); // foreign amount, ILS charge unknown yet
+      if (!charge && tx && tx.currency === 'foreign') flagField(flags, 'amountAgorot', 'סכום במטבע חוץ, החיוב בשקלים עוד לא ידוע'); // foreign amount, ILS charge unknown yet
       const type = cell('type');
       const isCredit = /זיכוי|החזר|ביטול/.test(type);
       if (isCredit && amount.agorot > 0) amount = { ...amount, agorot: -amount.agorot };
@@ -105,8 +105,8 @@ export function parseStatementTables(tables: Table[], today: ISODate = todayLoca
       }
       const rowChargeDate = findDate(cell('chargeDate'), today)?.date;
       const merchant = cell('merchant');
-      if (!merchant) uncertain.push('merchant');
-      if (date.uncertain) uncertain.push('transactionDate');
+      if (!merchant) flagField(flags, 'merchant', 'חסר שם בית עסק בקובץ');
+      if (date.uncertain) flagField(flags, 'transactionDate', 'השנה לא הופיעה בקובץ והושלמה');
 
       drafts.push({
         transactionDate: date.date,
@@ -116,7 +116,8 @@ export function parseStatementTables(tables: Table[], today: ISODate = todayLoca
         installmentCount,
         explicitChargeDate: rowChargeDate ?? sectionChargeDate,
         rawText: filled.join(' | '),
-        uncertain,
+        uncertain: flags.uncertain,
+        reasons: flags.reasons,
         categoryHint: cell('sector') || undefined,
       });
     }
